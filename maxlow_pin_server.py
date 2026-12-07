@@ -1,227 +1,70 @@
 import asyncio
-import json
-import random
 import os
 from aiohttp import web
+import hmac
+import uuid
 
-# Maxlow Designs - Player Cam PIN Signalling Server
-# Local-network test version
+auto_rooms = {}
 
-clients = {}
-pins = {}
-
-
-async def send_json(ws, data):
-    if ws is not None and not ws.closed:
-        await ws.send_str(json.dumps(data))
-
-
-def make_pin():
-    while True:
-        pin = f"{random.randint(0, 999999):06d}"
-        if pin not in pins:
-            return pin
-
-
-async def websocket_handler(request):
-    ws = web.WebSocketResponse(heartbeat=30)
+async def auto_handler(request):
+    secret = os.environ.get('MAXLOW_AUTO_TEST_KEY', '')
+    if len(secret) < 32:
+        raise web.HTTPServiceUnavailable(text='Private test disabled')
+    ws = web.WebSocketResponse(heartbeat=15, max_msg_size=131072)
     await ws.prepare(request)
-
-    client_id = None
-
-    print("Browser connected")
-
+    room = None
+    player = None
+    session = uuid.uuid4().hex
     try:
+        first = await ws.receive_json(timeout=10)
+        key = first.get('key', '')
+        if not isinstance(key, str) or not hmac.compare_digest(key.encode(), secret.encode()):
+            await ws.close(code=1008, message=b'Unauthorized')
+            return ws
+        match = str(uuid.UUID(first['match']))
+        player = str(uuid.UUID(first['player']))
+        opponent = str(uuid.UUID(first['opponent']))
+        if player == opponent or first.get('consent') is not True:
+            await ws.close(code=1008)
+            return ws
+        room = auto_rooms.setdefault(match, {})
+        if player in room or len(room) >= 2:
+            await ws.close(code=1008, message=b'Room occupied')
+            return ws
+        room[player] = (ws, opponent, session)
+        await ws.send_json({'type':'waiting','id':session})
+        peer = room.get(opponent)
+        if peer and peer[1] == player:
+            await peer[0].send_json({'type':'paired','peer':session,'initiator':False})
+            await ws.send_json({'type':'paired','peer':peer[2],'initiator':True})
         async for msg in ws:
-
             if msg.type != web.WSMsgType.TEXT:
                 continue
-
-            try:
-                data = json.loads(msg.data)
-            except Exception:
-                continue
-
-            message_type = data.get("type")
-
-            # ---------------------------------
-            # NORMAL CLIENT REGISTRATION
-            # ---------------------------------
-
-            if message_type == "register":
-                client_id = data.get("id")
-
-                if client_id:
-                    clients[client_id] = ws
-
-                    print(f"Registered: {client_id}")
-
-                    await send_json(ws, {
-                        "type": "registered",
-                        "id": client_id
-                    })
-
-                continue
-
-            # ---------------------------------
-            # AUTODARTS CREATES A PIN
-            # ---------------------------------
-
-            if message_type == "create_pin":
-
-                pin = make_pin()
-
-                autodarts_id = data.get("id")
-
-                if not autodarts_id:
-                    continue
-
-                client_id = autodarts_id
-                clients[client_id] = ws
-
-                pins[pin] = {
-                    "autodarts": autodarts_id,
-                    "camera": None
-                }
-
-                print(
-                    f"PIN created: {pin} -> {autodarts_id}"
-                )
-
-                await send_json(ws, {
-                    "type": "pin_created",
-                    "pin": pin
-                })
-
-                continue
-
-            # ---------------------------------
-            # CAMERA ENTERS THE PIN
-            # ---------------------------------
-
-            if message_type == "join_pin":
-
-                pin = str(data.get("pin", "")).strip()
-                camera_id = data.get("id")
-
-                room = pins.get(pin)
-
-                if not room:
-                    await send_json(ws, {
-                        "type": "pin_error",
-                        "message": "PIN not found"
-                    })
-                    continue
-
-                if not camera_id:
-                    continue
-
-                client_id = camera_id
-                clients[client_id] = ws
-
-                room["camera"] = camera_id
-
-                autodarts_id = room["autodarts"]
-
-                print(
-                    f"PIN paired: {pin} | "
-                    f"{autodarts_id} <-> {camera_id}"
-                )
-
-                await send_json(ws, {
-                    "type": "pin_joined",
-                    "pin": pin,
-                    "peer": autodarts_id
-                })
-
-                await send_json(
-                    clients.get(autodarts_id),
-                    {
-                        "type": "camera_paired",
-                        "pin": pin,
-                        "peer": camera_id
-                    }
-                )
-
-                continue
-
-            # ---------------------------------
-            # WEBRTC SIGNALLING
-            # offer / answer / ICE
-            # ---------------------------------
-
-            if message_type in (
-                "offer",
-                "answer",
-                "ice"
-            ):
-
-                target = data.get("target")
-
-                if target in clients:
-                    await send_json(
-                        clients[target],
-                        data
-                    )
-
-                continue
-
+            data = json.loads(msg.data)
+            kind = data.get('type')
+            if kind == 'leave':
+                break
+            peer = room.get(opponent)
+            if kind in ('offer','answer','ice') and peer and peer[1] == player and data.get('target') == peer[2]:
+                await peer[0].send_json({**data,'from':session,'target':peer[2]})
+    except (ValueError, KeyError, TypeError, AttributeError, asyncio.TimeoutError, ConnectionError):
+        pass
     finally:
-
-        if client_id:
-
-            if clients.get(client_id) is ws:
-                clients.pop(client_id, None)
-
-            print(
-                f"Browser disconnected: {client_id}"
-            )
-
-        # Remove any PIN room belonging
-        # to the disconnected Autodarts client.
-        dead_pins = []
-
-        for pin, room in pins.items():
-            if room["autodarts"] == client_id:
-                dead_pins.append(pin)
-
-        for pin in dead_pins:
-            pins.pop(pin, None)
-            print(f"PIN removed: {pin}")
-
+        if room is not None and player in room and room[player][0] is ws:
+            room.pop(player)
+            for peer in list(room.values()):
+                if not peer[0].closed:
+                    await peer[0].close(code=1000, message=b'Peer left')
+            if not room:
+                auto_rooms.pop(match, None)
+        await ws.close()
     return ws
 
-
 async def status(request):
-    return web.json_response({
-        "service": "Maxlow Player Cam",
-        "status": "online",
-        "clients": len(clients),
-        "pins": len(pins)
-    })
-
+    return web.json_response({'service':'Maxlow Auto Pairing Test','status':'online','enabled':len(os.environ.get('MAXLOW_AUTO_TEST_KEY','')) >= 32})
 
 app = web.Application()
-
-app.router.add_get("/", status)
-app.router.add_get("/ws", websocket_handler)
-
-
-if __name__ == "__main__":
-
-    print("")
-    print("===================================")
-    print(" MAXLOW PLAYER CAM PIN SERVER")
-    print("===================================")
-    print("")
-    print("WebSocket:")
-    print("ws://192.168.1.100:8000/ws")
-    print("")
-    print("Waiting for connections...")
-    print("")
-
-    web.run_app(
-        app,
-        host="0.0.0.0",
-    port=int(os.environ.get("PORT", 8000))
-    )
+app.router.add_get('/', status)
+app.router.add_get('/ws/auto', auto_handler)
+if __name__ == '__main__':
+    web.run_app(app, host='0.0.0.0', port=int(os.environ.get('PORT',8000)))
