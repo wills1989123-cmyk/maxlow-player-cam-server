@@ -5,11 +5,12 @@ No PINs, codes or shared secrets.
 
 How a player is identified
 --------------------------
-Each browser sends its own Autodarts access token (a Keycloak-signed JWT).
-The server checks the signature against Autodarts' public signing keys,
-checks issuer and expiry, and takes the Autodarts user ID from the token's
-`sub` claim. The token is used for that check only: it is never logged,
-stored, forwarded or used to call Autodarts.
+Each browser sends its own Autodarts sign-in token. The server asks
+Autodarts' own profile endpoint (api.autodarts.com/user/v1/profile) who the
+token belongs to, and accepts it only when Autodarts answers with the same
+user ID the token names. (Older Keycloak tokens are checked against
+Autodarts' public signing keys instead.) The token is used for that check
+only: it is never logged or stored, and it is sent nowhere except Autodarts.
 
 How players are paired
 ----------------------
@@ -39,6 +40,7 @@ PORT                      default 8000
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import time
@@ -72,6 +74,16 @@ ISSUERS = [
     if i.strip()
 ]
 ISSUER = ISSUERS[0]
+# Current Autodarts sign-in (issuer https://api.autodarts.com/auth): the token
+# is confirmed by asking Autodarts' own profile endpoint, which only answers a
+# valid, unexpired token and returns that account's user ID. The URL is fixed
+# here (never taken from the token), so tokens are only ever sent to Autodarts.
+PROFILE_ISSUERS = [
+    i.strip().rstrip("/")
+    for i in os.environ.get("MAXLOW_AUTODARTS_PROFILE_ISSUERS", "https://api.autodarts.com/auth").split(",")
+    if i.strip()
+]
+PROFILE_URL = os.environ.get("MAXLOW_AUTODARTS_PROFILE_URL", "https://api.autodarts.com/user/v1/profile")
 AUDIENCE = os.environ.get("MAXLOW_AUTODARTS_AUDIENCE", "").strip() or None
 ALLOWED_ORIGINS = {
     o.strip().rstrip("/")
@@ -111,12 +123,21 @@ class AuthError(Exception):
 
 
 class TokenVerifier:
-    """Verifies Autodarts (Keycloak) access tokens against the public JWKS."""
+    """Confirms who an Autodarts sign-in token belongs to.
 
-    def __init__(self, issuers=None, audience=AUDIENCE, jwk_clients=None):
+    - Keycloak issuers (ISSUERS): signature checked against the public JWKS.
+    - Current Autodarts issuer (PROFILE_ISSUERS): Autodarts' profile endpoint
+      confirms the token and returns the account ID, which must equal `sub`.
+    """
+
+    def __init__(self, issuers=None, audience=AUDIENCE, jwk_clients=None,
+                 profile_issuers=None, profile_fetch=None):
         self.issuers = [i.rstrip("/") for i in (issuers or ISSUERS)]
+        self.profile_issuers = [i.rstrip("/") for i in (profile_issuers or PROFILE_ISSUERS)]
         self.audience = audience
         self.jwk_clients = dict(jwk_clients or {})
+        self.profile_fetch = profile_fetch or fetch_profile
+        self.cache = {}   # sha256(token) -> (user_id, expires_at)
 
     def _client(self, issuer):
         client = self.jwk_clients.get(issuer)
@@ -138,7 +159,7 @@ class TokenVerifier:
         except jwt.PyJWTError:
             raise AuthError("Malformed token") from None
         if issuer not in self.issuers:
-            raise AuthError("Token issuer not allowed")
+            raise AuthError(f"Token issuer not allowed: {issuer[:80]}")
         try:
             signing_key = self._client(issuer).get_signing_key_from_jwt(token)
             claims = jwt.decode(
@@ -161,9 +182,58 @@ class TokenVerifier:
         return canonical_uuid(claims.get("sub"), "Token subject")
 
     async def verify(self, token):
+        if not isinstance(token, str) or token.count(".") != 2 or len(token) > 8192:
+            raise AuthError("Malformed token")
+        try:
+            claims = jwt.decode(token, options={"verify_signature": False})
+        except jwt.PyJWTError:
+            raise AuthError("Malformed token") from None
+        issuer = str(claims.get("iss", "")).rstrip("/")
+        if issuer in self.profile_issuers:
+            return await self.verify_with_profile(token, claims)
         # PyJWKClient fetches keys with blocking urllib, so keep it off the loop.
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self.verify_sync, token)
+
+    async def verify_with_profile(self, token, claims):
+        exp = claims.get("exp")
+        if not isinstance(exp, (int, float)) or exp < time.time() - 30:
+            raise AuthError("Token expired")
+        sub = canonical_uuid(claims.get("sub"), "Token subject")
+        key = hashlib.sha256(token.encode()).hexdigest()
+        hit = self.cache.get(key)
+        if hit and hit[1] > time.time():
+            return hit[0]
+        try:
+            status, profile = await self.profile_fetch(token)
+        except Exception:
+            raise AuthError("Autodarts sign-in check unavailable") from None
+        if status != 200 or not isinstance(profile, dict):
+            raise AuthError("Autodarts did not accept the sign-in")
+        account = canonical_uuid(profile.get("id"), "Autodarts account")
+        if account != sub:
+            raise AuthError("Sign-in does not match the Autodarts account")
+        if len(self.cache) > 5000:
+            self.cache.clear()
+        self.cache[key] = (account, min(exp, time.time() + 600))
+        return account
+
+
+async def fetch_profile(token):
+    """Ask Autodarts who this token belongs to. Returns (status, json-or-None)."""
+    import aiohttp
+    timeout = aiohttp.ClientTimeout(total=10)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(PROFILE_URL, headers={
+            "Authorization": "Bearer " + token, "Accept": "application/json",
+        }) as resp:
+            body = None
+            if resp.status == 200:
+                try:
+                    body = await resp.json(content_type=None)
+                except ValueError:
+                    body = None
+            return resp.status, body
 
 
 def canonical_uuid(value, label):
